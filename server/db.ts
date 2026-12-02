@@ -137,6 +137,7 @@ export type OutgoingCategory =
   | 'supplies'
   | 'pharmacy_meds'
   | 'labs'
+  | 'radiology'
   | 'doctors'
   | 'devices'
   | 'ambulance_blood'
@@ -144,9 +145,24 @@ export type OutgoingCategory =
   | 'physiotherapy'
   | 'treatment_stores';
 
+export type TreatmentStoreKey = 'youssef' | 'hassan' | 'other';
+
+export interface OutgoingDoctor {
+  id: string;
+  name: string;
+  specialty?: string;
+  phone?: string;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface OutgoingRecord {
   id: string;
   category: OutgoingCategory;
+  storeName?: TreatmentStoreKey;
+  doctorId?: string;
+  doctorName?: string;
   caseName: string;
   caseAccountId?: string;
   date: string;
@@ -173,6 +189,18 @@ export interface ProfitDistributionRecord {
   createdAt: string;
 }
 
+export interface ExternalExpenseRecord {
+  id: string;
+  title: string;
+  recipientName: string;
+  paymentMethod: RevenuePaymentMethod;
+  date: string;
+  amount: number;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface DatabaseSchema {
   users: User[];
   roles: Role[];
@@ -185,7 +213,9 @@ export interface DatabaseSchema {
   caseAccounts?: CaseAccount[];
   revenues?: RevenueRecord[];
   outgoings?: OutgoingRecord[];
+  outgoingDoctors?: OutgoingDoctor[];
   profitDistributions?: ProfitDistributionRecord[];
+  externalExpenses?: ExternalExpenseRecord[];
 }
 
 const DB_SQLITE_PATH = path.join(process.cwd(), 'database.sqlite');
@@ -782,9 +812,22 @@ export class SQLiteDatabase {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS outgoing_doctors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        specialty TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS outgoings (
         id TEXT PRIMARY KEY,
         category TEXT NOT NULL,
+        store_name TEXT,
+        doctor_id TEXT,
+        doctor_name TEXT,
         case_name TEXT NOT NULL,
         case_account_id TEXT,
         date TEXT NOT NULL,
@@ -810,7 +853,30 @@ export class SQLiteDatabase {
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS external_expenses (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        recipient_name TEXT NOT NULL DEFAULT '',
+        payment_method TEXT NOT NULL DEFAULT 'cash',
+        date TEXT NOT NULL,
+        amount REAL NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
+
+    // Safe column migration for outgoings table (treatment stores & doctors)
+    try {
+      this.db.exec("ALTER TABLE outgoings ADD COLUMN store_name TEXT;");
+    } catch (e) {}
+    try {
+      this.db.exec("ALTER TABLE outgoings ADD COLUMN doctor_id TEXT;");
+    } catch (e) {}
+    try {
+      this.db.exec("ALTER TABLE outgoings ADD COLUMN doctor_name TEXT;");
+    } catch (e) {}
 
     // Safe column migration for invoices table
     try {
@@ -2275,12 +2341,114 @@ export class SQLiteDatabase {
     return true;
   }
 
+  // --- Outgoing Doctors Registry Operations ---
+  public getOutgoingDoctors(): OutgoingDoctor[] {
+    const rows = this.queryAll('SELECT * FROM outgoing_doctors ORDER BY name ASC, created_at ASC');
+    return rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      specialty: r.specialty || '',
+      phone: r.phone || '',
+      notes: r.notes || '',
+      createdBy: r.created_by,
+      createdAt: r.created_at
+    }));
+  }
+
+  public getOutgoingDoctorById(id: string): OutgoingDoctor | undefined {
+    const r = this.queryOne('SELECT * FROM outgoing_doctors WHERE id = ?', [id]);
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      name: r.name,
+      specialty: r.specialty || '',
+      phone: r.phone || '',
+      notes: r.notes || '',
+      createdBy: r.created_by,
+      createdAt: r.created_at
+    };
+  }
+
+  public getOutgoingDoctorByName(name: string): OutgoingDoctor | undefined {
+    const clean = name.trim().toLowerCase();
+    return this.getOutgoingDoctors().find(d => d.name.trim().toLowerCase() === clean);
+  }
+
+  public saveOutgoingDoctor(doctor: OutgoingDoctor, executor: string, ip: string, ua: string): OutgoingDoctor {
+    const existing = this.getOutgoingDoctorById(doctor.id);
+    const record: OutgoingDoctor = {
+      ...doctor,
+      name: doctor.name.trim(),
+      specialty: (doctor.specialty || '').trim(),
+      phone: (doctor.phone || '').trim(),
+      notes: (doctor.notes || '').trim(),
+      createdBy: existing ? existing.createdBy : doctor.createdBy,
+      createdAt: existing ? existing.createdAt : doctor.createdAt
+    };
+
+    this.transaction(() => {
+      this.run(
+        'INSERT OR REPLACE INTO outgoing_doctors (id, name, specialty, phone, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [
+          record.id,
+          record.name,
+          record.specialty || '',
+          record.phone || '',
+          record.notes || '',
+          record.createdBy,
+          record.createdAt
+        ]
+      );
+
+      if (existing && existing.name !== record.name) {
+        this.run('UPDATE outgoings SET doctor_name = ? WHERE doctor_id = ?', [record.name, record.id]);
+      }
+    });
+
+    this.logActivity(
+      executor,
+      existing ? 'تعديل بيانات طبيب أساسي' : 'إضافة طبيب أساسي',
+      `${existing ? 'تعديل' : 'إضافة'} الطبيب "${record.name}" في حسابات قسم الخارج`,
+      ip,
+      ua
+    );
+    return record;
+  }
+
+  public deleteOutgoingDoctor(id: string, executor: string, ip: string, ua: string): boolean {
+    const existing = this.getOutgoingDoctorById(id);
+    if (!existing) return false;
+
+    const usage = this.queryOne<{ count: number }>(
+      'SELECT COUNT(*) as count FROM outgoings WHERE doctor_id = ?',
+      [id]
+    );
+    if (usage && Number(usage.count) > 0) {
+      throw new Error(`لا يمكن حذف الطبيب "${existing.name}" لوجود ${usage.count} مصروفات مسجلة في حسابه`);
+    }
+
+    this.run('DELETE FROM outgoing_doctors WHERE id = ?', [id]);
+    this.save();
+
+    this.logActivity(
+      executor,
+      'حذف طبيب أساسي',
+      `حذف الطبيب "${existing.name}" من قائمة الأطباء الأساسيين`,
+      ip,
+      ua
+    );
+    return true;
+  }
+
   // --- Outgoings / Section 3 Operations ---
   public getOutgoings(): OutgoingRecord[] {
     const rows = this.queryAll('SELECT * FROM outgoings ORDER BY date DESC, created_at DESC');
     return rows.map(r => ({
       id: r.id,
       category: r.category as OutgoingCategory,
+      storeName: r.store_name ? (r.store_name as TreatmentStoreKey) : undefined,
+      doctorId: r.doctor_id || undefined,
+      doctorName: r.doctor_name || undefined,
       caseName: r.case_name,
       caseAccountId: r.case_account_id || undefined,
       date: r.date,
@@ -2297,6 +2465,9 @@ export class SQLiteDatabase {
     return {
       id: r.id,
       category: r.category as OutgoingCategory,
+      storeName: r.store_name ? (r.store_name as TreatmentStoreKey) : undefined,
+      doctorId: r.doctor_id || undefined,
+      doctorName: r.doctor_name || undefined,
       caseName: r.case_name,
       caseAccountId: r.case_account_id || undefined,
       date: r.date,
@@ -2313,6 +2484,7 @@ export class SQLiteDatabase {
       supplies: 'المستلزمات',
       pharmacy_meds: 'ادوية الصيدلية',
       labs: 'تحاليل',
+      radiology: 'الأشعة',
       doctors: 'اطباء',
       devices: 'أجهزه',
       ambulance_blood: 'اسعاف دم وصفائح دمويه',
@@ -2320,9 +2492,31 @@ export class SQLiteDatabase {
       physiotherapy: 'علاج طبيعي',
       treatment_stores: 'مخازن علاجات'
     };
+    const storeLabels: Record<TreatmentStoreKey, string> = {
+      youssef: 'مخزن علاجات يوسف',
+      hassan: 'مخزن علاجات حسن',
+      other: 'مخازن علاجات أخرى'
+    };
+
+    const normalizedStoreName =
+      outgoing.category === 'treatment_stores' && outgoing.storeName
+        ? outgoing.storeName
+        : undefined;
+
+    const normalizedDoctorId =
+      outgoing.category === 'doctors' && outgoing.doctorId
+        ? outgoing.doctorId
+        : undefined;
+    const normalizedDoctorName =
+      outgoing.category === 'doctors' && outgoing.doctorName
+        ? outgoing.doctorName.trim()
+        : undefined;
 
     const record: OutgoingRecord = {
       ...outgoing,
+      storeName: normalizedStoreName,
+      doctorId: normalizedDoctorId,
+      doctorName: normalizedDoctorName,
       amount: Math.round(outgoing.amount * 100) / 100,
       notes: outgoing.notes || '',
       createdBy: existing ? existing.createdBy : outgoing.createdBy,
@@ -2330,10 +2524,13 @@ export class SQLiteDatabase {
     };
 
     this.run(
-      'INSERT OR REPLACE INTO outgoings (id, category, case_name, case_account_id, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO outgoings (id, category, store_name, doctor_id, doctor_name, case_name, case_account_id, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         record.id,
         record.category,
+        record.storeName || null,
+        record.doctorId || null,
+        record.doctorName || null,
         record.caseName.trim(),
         record.caseAccountId || null,
         record.date,
@@ -2345,10 +2542,17 @@ export class SQLiteDatabase {
     );
     this.save();
 
+    let catDesc = categoryLabels[record.category];
+    if (record.storeName) {
+      catDesc = `${catDesc} - ${storeLabels[record.storeName]}`;
+    } else if (record.doctorName) {
+      catDesc = `${catDesc} - ${record.doctorName}`;
+    }
+
     this.logActivity(
       executor,
       existing ? 'تعديل بند خارج' : 'تسجيل بند خارج',
-      `${existing ? 'تعديل' : 'تسجيل'} مصروف خارج (${categoryLabels[record.category]}) بمبلغ ${record.amount} جنيه للحالة "${record.caseName}" بتاريخ ${record.date}`,
+      `${existing ? 'تعديل' : 'تسجيل'} مصروف خارج (${catDesc}) بمبلغ ${record.amount} جنيه للحالة "${record.caseName}" بتاريخ ${record.date}`,
       ip,
       ua
     );
@@ -2490,10 +2694,103 @@ export class SQLiteDatabase {
     return true;
   }
 
+  // --- External Expenses / Section 5 Operations (مصاريف خارجية) ---
+  public getExternalExpenses(): ExternalExpenseRecord[] {
+    const rows = this.queryAll('SELECT * FROM external_expenses ORDER BY date DESC, created_at DESC');
+    return rows.map(r => ({
+      id: r.id,
+      title: r.title,
+      recipientName: r.recipient_name || '',
+      paymentMethod: (r.payment_method || 'cash') as RevenuePaymentMethod,
+      date: r.date,
+      amount: Number(r.amount) || 0,
+      notes: r.notes || '',
+      createdBy: r.created_by,
+      createdAt: r.created_at
+    }));
+  }
+
+  public getExternalExpenseById(id: string): ExternalExpenseRecord | undefined {
+    const r = this.queryOne('SELECT * FROM external_expenses WHERE id = ?', [id]);
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      title: r.title,
+      recipientName: r.recipient_name || '',
+      paymentMethod: (r.payment_method || 'cash') as RevenuePaymentMethod,
+      date: r.date,
+      amount: Number(r.amount) || 0,
+      notes: r.notes || '',
+      createdBy: r.created_by,
+      createdAt: r.created_at
+    };
+  }
+
+  public saveExternalExpense(expense: ExternalExpenseRecord, executor: string, ip: string, ua: string): ExternalExpenseRecord {
+    const existing = this.getExternalExpenseById(expense.id);
+    const methodLabels: Record<RevenuePaymentMethod, string> = {
+      cash: 'نقدي',
+      instapay: 'تحويل انستا باي',
+      e_wallet: 'محفظة الكترونية',
+      bank_transfer: 'تحويل بنكي'
+    };
+
+    const record: ExternalExpenseRecord = {
+      ...expense,
+      title: expense.title.trim(),
+      recipientName: (expense.recipientName || '').trim(),
+      amount: Math.round((Number(expense.amount) || 0) * 100) / 100,
+      notes: expense.notes || '',
+      createdBy: existing ? existing.createdBy : expense.createdBy,
+      createdAt: existing ? existing.createdAt : expense.createdAt
+    };
+
+    this.run(
+      'INSERT OR REPLACE INTO external_expenses (id, title, recipient_name, payment_method, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        record.id,
+        record.title,
+        record.recipientName,
+        record.paymentMethod,
+        record.date,
+        record.amount,
+        record.notes || '',
+        record.createdBy,
+        record.createdAt
+      ]
+    );
+    this.save();
+
+    this.logActivity(
+      executor,
+      existing ? 'تعديل مصروف خارجي' : 'تسجيل مصروف خارجي',
+      `${existing ? 'تعديل' : 'تسجيل'} مصروف خارجي "${record.title}" بمبلغ ${record.amount} جنيه (${methodLabels[record.paymentMethod]} - التاريخ: ${record.date})`,
+      ip,
+      ua
+    );
+    return record;
+  }
+
+  public deleteExternalExpense(id: string, executor: string, ip: string, ua: string): boolean {
+    const existing = this.getExternalExpenseById(id);
+    if (!existing) return false;
+    this.run('DELETE FROM external_expenses WHERE id = ?', [id]);
+    this.save();
+
+    this.logActivity(
+      executor,
+      'حذف مصروف خارجي',
+      `حذف مصروف خارجي "${existing.title}" بمبلغ ${existing.amount} جنيه بتاريخ ${existing.date}`,
+      ip,
+      ua
+    );
+    return true;
+  }
+
   // --- Full Database Backup & Restore Operations ---
   public getFullBackup() {
     return {
-      version: '1.4',
+      version: '1.6',
       exportedAt: new Date().toISOString(),
       appName: 'High Care ERB',
       settings: this.getSettings(),
@@ -2504,8 +2801,10 @@ export class SQLiteDatabase {
       invoices: this.getInvoices(),
       caseAccounts: this.getCaseAccounts(),
       revenues: this.getRevenues(),
+      outgoingDoctors: this.getOutgoingDoctors(),
       outgoings: this.getOutgoings(),
       profitDistributions: this.getProfitDistributions(),
+      externalExpenses: this.getExternalExpenses(),
       activityLogs: this.getActivityLogs()
     };
   }
@@ -2515,7 +2814,7 @@ export class SQLiteDatabase {
       throw new Error('ملف النسخة الاحتياطية غير صالح أو فارغ');
     }
 
-    const { settings, roles, users, customers, services, invoices, caseAccounts, revenues, outgoings, profitDistributions, activityLogs } = data;
+    const { settings, roles, users, customers, services, invoices, caseAccounts, revenues, outgoingDoctors, outgoings, profitDistributions, externalExpenses, activityLogs } = data;
 
     if (!Array.isArray(invoices) || !Array.isArray(services) || !Array.isArray(users)) {
       throw new Error('ملف النسخة الاحتياطية لا يحتوي على هيكل البيانات المطلوب (الفواتير، الخدمات، المستخدمين)');
@@ -2532,8 +2831,10 @@ export class SQLiteDatabase {
       this.run('DELETE FROM activity_logs');
       this.run('DELETE FROM case_accounts');
       this.run('DELETE FROM revenues');
+      this.run('DELETE FROM outgoing_doctors');
       this.run('DELETE FROM outgoings');
       this.run('DELETE FROM profit_distributions');
+      this.run('DELETE FROM external_expenses');
 
       // 2. Insert Settings
       if (settings) {
@@ -2712,13 +3013,33 @@ export class SQLiteDatabase {
         });
       }
 
+      if (Array.isArray(outgoingDoctors)) {
+        outgoingDoctors.forEach((doc: any) => {
+          this.run(
+            'INSERT OR REPLACE INTO outgoing_doctors (id, name, specialty, phone, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [
+              doc.id,
+              doc.name || '',
+              doc.specialty || '',
+              doc.phone || '',
+              doc.notes || '',
+              doc.createdBy || doc.created_by || 'admin',
+              doc.createdAt || doc.created_at || new Date().toISOString()
+            ]
+          );
+        });
+      }
+
       if (Array.isArray(outgoings)) {
         outgoings.forEach((out: any) => {
           this.run(
-            'INSERT OR REPLACE INTO outgoings (id, category, case_name, case_account_id, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT OR REPLACE INTO outgoings (id, category, store_name, doctor_id, doctor_name, case_name, case_account_id, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
               out.id,
               out.category || 'supplies',
+              out.storeName || out.store_name || null,
+              out.doctorId || out.doctor_id || null,
+              out.doctorName || out.doctor_name || null,
               out.caseName || out.case_name || '',
               out.caseAccountId || out.case_account_id || null,
               out.date || '',
@@ -2755,6 +3076,25 @@ export class SQLiteDatabase {
               pd.notes || '',
               pd.createdBy || pd.created_by || 'admin',
               pd.createdAt || pd.created_at || new Date().toISOString()
+            ]
+          );
+        });
+      }
+
+      if (Array.isArray(externalExpenses)) {
+        externalExpenses.forEach((exp: any) => {
+          this.run(
+            'INSERT OR REPLACE INTO external_expenses (id, title, recipient_name, payment_method, date, amount, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              exp.id,
+              exp.title || '',
+              exp.recipientName || exp.recipient_name || '',
+              exp.paymentMethod || exp.payment_method || 'cash',
+              exp.date || '',
+              exp.amount ?? 0,
+              exp.notes || '',
+              exp.createdBy || exp.created_by || 'admin',
+              exp.createdAt || exp.created_at || new Date().toISOString()
             ]
           );
         });

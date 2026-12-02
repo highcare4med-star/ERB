@@ -2,12 +2,15 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { ArrowLeft, Download, Printer, Filter, RefreshCw, MessageCircle, X, Send, Phone, ExternalLink } from 'lucide-react';
 import {
   CaseAccount,
+  ExternalExpenseRecord,
   OutgoingCategory,
+  OutgoingDoctor,
   OutgoingRecord,
   ProfitDistributionRecord,
   RevenuePaymentMethod,
   RevenueRecord,
-  Settings
+  Settings,
+  TreatmentStoreKey
 } from '../types';
 
 export type AccountsReportType =
@@ -15,12 +18,14 @@ export type AccountsReportType =
   | 'revenues'
   | 'outgoings'
   | 'profit_distribution'
+  | 'external_expenses'
   | 'comprehensive';
 
 export const OUTGOING_CATEGORIES: { value: OutgoingCategory; label: string }[] = [
   { value: 'supplies', label: 'المستلزمات' },
   { value: 'pharmacy_meds', label: 'ادوية الصيدلية' },
   { value: 'labs', label: 'تحاليل' },
+  { value: 'radiology', label: 'الأشعة' },
   { value: 'doctors', label: 'اطباء' },
   { value: 'devices', label: 'أجهزه' },
   { value: 'ambulance_blood', label: 'اسعاف دم وصفائح دمويه' },
@@ -33,12 +38,25 @@ export const OUTGOING_CATEGORY_LABELS: Record<OutgoingCategory, string> = {
   supplies: 'المستلزمات',
   pharmacy_meds: 'ادوية الصيدلية',
   labs: 'تحاليل',
+  radiology: 'الأشعة',
   doctors: 'اطباء',
   devices: 'أجهزه',
   ambulance_blood: 'اسعاف دم وصفائح دمويه',
   abg: 'ABG',
   physiotherapy: 'علاج طبيعي',
   treatment_stores: 'مخازن علاجات'
+};
+
+export const TREATMENT_STORES: { value: TreatmentStoreKey; label: string }[] = [
+  { value: 'youssef', label: 'مخزن علاجات يوسف' },
+  { value: 'hassan', label: 'مخزن علاجات حسن' },
+  { value: 'other', label: 'مخازن علاجات أخرى' }
+];
+
+export const TREATMENT_STORE_LABELS: Record<TreatmentStoreKey, string> = {
+  youssef: 'مخزن علاجات يوسف',
+  hassan: 'مخزن علاجات حسن',
+  other: 'مخازن علاجات أخرى'
 };
 
 const PAYMENT_METHOD_LABELS: Record<RevenuePaymentMethod, string> = {
@@ -52,10 +70,14 @@ interface AccountsReportPrintProps {
   token: string;
   initialReportType: AccountsReportType;
   initialOutgoingCategory?: 'all' | OutgoingCategory;
+  initialTreatmentStore?: 'all' | TreatmentStoreKey;
+  initialDoctorId?: string;
   caseAccounts: CaseAccount[];
   revenues: RevenueRecord[];
   outgoings: OutgoingRecord[];
+  outgoingDoctors?: OutgoingDoctor[];
   profitDistributions: ProfitDistributionRecord[];
+  externalExpenses?: ExternalExpenseRecord[];
   onBack: () => void;
 }
 
@@ -70,10 +92,14 @@ export default function AccountsReportPrint({
   token,
   initialReportType,
   initialOutgoingCategory = 'all',
+  initialTreatmentStore = 'all',
+  initialDoctorId = 'all',
   caseAccounts,
   revenues,
   outgoings,
+  outgoingDoctors = [],
   profitDistributions,
+  externalExpenses = [],
   onBack
 }: AccountsReportPrintProps) {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -97,6 +123,10 @@ export default function AccountsReportPrint({
   const [selectedOutgoingCat, setSelectedOutgoingCat] = useState<'all' | OutgoingCategory>(
     initialOutgoingCategory
   );
+  const [selectedTreatmentStore, setSelectedTreatmentStore] = useState<'all' | TreatmentStoreKey>(
+    initialTreatmentStore
+  );
+  const [selectedDoctorId, setSelectedDoctorId] = useState<string>(initialDoctorId);
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
 
@@ -152,12 +182,28 @@ export default function AccountsReportPrint({
       if (reportType === 'outgoings' && selectedOutgoingCat !== 'all' && o.category !== selectedOutgoingCat) {
         return false;
       }
+      if (
+        reportType === 'outgoings' &&
+        selectedOutgoingCat === 'treatment_stores' &&
+        selectedTreatmentStore !== 'all' &&
+        o.storeName !== selectedTreatmentStore
+      ) {
+        return false;
+      }
+      if (
+        reportType === 'outgoings' &&
+        selectedOutgoingCat === 'doctors' &&
+        selectedDoctorId !== 'all' &&
+        o.doctorId !== selectedDoctorId
+      ) {
+        return false;
+      }
       if (selectedCase !== 'all' && o.caseName.trim() !== selectedCase) return false;
       if (dateFrom && o.date < dateFrom) return false;
       if (dateTo && o.date > dateTo) return false;
       return true;
     });
-  }, [outgoings, reportType, selectedOutgoingCat, selectedCase, dateFrom, dateTo]);
+  }, [outgoings, reportType, selectedOutgoingCat, selectedTreatmentStore, selectedDoctorId, selectedCase, dateFrom, dateTo]);
 
   const filteredProfitDistributions = useMemo(() => {
     return profitDistributions.filter(p => {
@@ -167,6 +213,14 @@ export default function AccountsReportPrint({
       return true;
     });
   }, [profitDistributions, selectedCase, dateFrom, dateTo]);
+
+  const filteredExternalExpenses = useMemo(() => {
+    return externalExpenses.filter(ex => {
+      if (dateFrom && ex.date < dateFrom) return false;
+      if (dateTo && ex.date > dateTo) return false;
+      return true;
+    });
+  }, [externalExpenses, dateFrom, dateTo]);
 
   // Aggregations
   const caseTotals = useMemo(() => {
@@ -194,6 +248,7 @@ export default function AccountsReportPrint({
       supplies: { count: 0, total: 0 },
       pharmacy_meds: { count: 0, total: 0 },
       labs: { count: 0, total: 0 },
+      radiology: { count: 0, total: 0 },
       doctors: { count: 0, total: 0 },
       devices: { count: 0, total: 0 },
       ambulance_blood: { count: 0, total: 0 },
@@ -201,6 +256,22 @@ export default function AccountsReportPrint({
       physiotherapy: { count: 0, total: 0 },
       treatment_stores: { count: 0, total: 0 }
     };
+    const byTreatmentStore: Record<TreatmentStoreKey, { count: number; total: number }> = {
+      youssef: { count: 0, total: 0 },
+      hassan: { count: 0, total: 0 },
+      other: { count: 0, total: 0 }
+    };
+    const doctorMap = new Map<string, { id: string; name: string; specialty?: string; count: number; total: number }>();
+    outgoingDoctors.forEach(doc => {
+      doctorMap.set(doc.id, {
+        id: doc.id,
+        name: doc.name,
+        specialty: doc.specialty,
+        count: 0,
+        total: 0
+      });
+    });
+
     let grandTotal = 0;
     filteredOutgoings.forEach(o => {
       grandTotal += o.amount;
@@ -208,9 +279,30 @@ export default function AccountsReportPrint({
         byCategory[o.category].count += 1;
         byCategory[o.category].total += o.amount;
       }
+      if (o.category === 'treatment_stores' && o.storeName && byTreatmentStore[o.storeName]) {
+        byTreatmentStore[o.storeName].count += 1;
+        byTreatmentStore[o.storeName].total += o.amount;
+      }
+      if (o.category === 'doctors') {
+        const key = o.doctorId || '__unassigned__';
+        const existingEntry = doctorMap.get(key);
+        if (existingEntry) {
+          existingEntry.count += 1;
+          existingEntry.total += o.amount;
+        } else {
+          doctorMap.set(key, {
+            id: key,
+            name: o.doctorName || 'أطباء (غير محدد)',
+            count: 1,
+            total: o.amount
+          });
+        }
+      }
     });
-    return { grandTotal, byCategory };
-  }, [filteredOutgoings]);
+
+    const byDoctor = Array.from(doctorMap.values()).filter(d => d.id !== '__unassigned__' || d.count > 0);
+    return { grandTotal, byCategory, byTreatmentStore, byDoctor };
+  }, [filteredOutgoings, outgoingDoctors]);
 
   const profitTotals = useMemo(() => {
     return filteredProfitDistributions.reduce(
@@ -226,20 +318,46 @@ export default function AccountsReportPrint({
     );
   }, [filteredProfitDistributions]);
 
+  const externalExpenseTotals = useMemo(() => {
+    const totals = { total: 0, cash: 0, instapay: 0, e_wallet: 0, bank_transfer: 0 };
+    filteredExternalExpenses.forEach(ex => {
+      totals.total += ex.amount;
+      if (totals[ex.paymentMethod] !== undefined) {
+        totals[ex.paymentMethod] += ex.amount;
+      }
+    });
+    return totals;
+  }, [filteredExternalExpenses]);
+
   const netAfterOutgoings = revenueTotals.total - outgoingTotals.grandTotal;
   const netAfterAllCosts = revenueTotals.total - (caseTotals.cost + outgoingTotals.grandTotal);
+  const netAfterAllCostsAndExternal =
+    revenueTotals.total - (caseTotals.cost + outgoingTotals.grandTotal + externalExpenseTotals.total);
+
+  const selectedDoctorObj = useMemo(
+    () => (selectedDoctorId !== 'all' ? outgoingDoctors.find(d => d.id === selectedDoctorId) : undefined),
+    [selectedDoctorId, outgoingDoctors]
+  );
 
   const reportTitle = useMemo(() => {
     if (reportType === 'case_accounts') return 'تقرير حسابات الحالات';
     if (reportType === 'revenues') return 'تقرير قسم الإيرادات والتحصيلات';
     if (reportType === 'outgoings') {
-      return selectedOutgoingCat === 'all'
-        ? 'تقرير قسم الخارج (جميع البنود)'
-        : `تقرير قسم الخارج — ${OUTGOING_CATEGORY_LABELS[selectedOutgoingCat]}`;
+      if (selectedOutgoingCat === 'all') {
+        return 'تقرير قسم الخارج (جميع البنود)';
+      }
+      if (selectedOutgoingCat === 'treatment_stores' && selectedTreatmentStore !== 'all') {
+        return `تقرير قسم الخارج — ${TREATMENT_STORE_LABELS[selectedTreatmentStore]}`;
+      }
+      if (selectedOutgoingCat === 'doctors' && selectedDoctorId !== 'all' && selectedDoctorObj) {
+        return `تقرير حساب الطبيب — ${selectedDoctorObj.name}`;
+      }
+      return `تقرير قسم الخارج — ${OUTGOING_CATEGORY_LABELS[selectedOutgoingCat]}`;
     }
     if (reportType === 'profit_distribution') return 'تقرير توزيع الأرباح';
+    if (reportType === 'external_expenses') return 'تقرير المصاريف الخارجية';
     return 'التقرير المالي الشامل (كامل الحسابات)';
-  }, [reportType, selectedOutgoingCat]);
+  }, [reportType, selectedOutgoingCat, selectedTreatmentStore, selectedDoctorId, selectedDoctorObj]);
 
   const todayStr = new Date().toISOString().split('T')[0];
   const refCode = `HC-ACC-${todayStr.replace(/-/g, '')}`;
@@ -249,18 +367,21 @@ export default function AccountsReportPrint({
     if (reportType === 'revenues') return filteredRevenues.length;
     if (reportType === 'outgoings') return filteredOutgoings.length;
     if (reportType === 'profit_distribution') return filteredProfitDistributions.length;
+    if (reportType === 'external_expenses') return filteredExternalExpenses.length;
     return (
       filteredCaseAccounts.length +
       filteredRevenues.length +
       filteredOutgoings.length +
-      filteredProfitDistributions.length
+      filteredProfitDistributions.length +
+      filteredExternalExpenses.length
     );
   }, [
     reportType,
     filteredCaseAccounts.length,
     filteredRevenues.length,
     filteredOutgoings.length,
-    filteredProfitDistributions.length
+    filteredProfitDistributions.length,
+    filteredExternalExpenses.length
   ]);
 
   const getCleanFileName = () => {
@@ -268,6 +389,7 @@ export default function AccountsReportPrint({
       supplies: 'Supplies',
       pharmacy_meds: 'Pharmacy_Meds',
       labs: 'Labs',
+      radiology: 'Radiology',
       doctors: 'Doctors',
       devices: 'Devices',
       ambulance_blood: 'Ambulance_Blood',
@@ -276,19 +398,44 @@ export default function AccountsReportPrint({
       treatment_stores: 'Treatment_Stores'
     };
 
+    const storeSuffix =
+      selectedOutgoingCat === 'treatment_stores' && selectedTreatmentStore !== 'all'
+        ? selectedTreatmentStore === 'youssef'
+          ? '_Youssef'
+          : selectedTreatmentStore === 'hassan'
+            ? '_Hassan'
+            : '_Other'
+        : '';
+
+    let doctorSuffix = '';
+    if (selectedOutgoingCat === 'doctors' && selectedDoctorId !== 'all' && selectedDoctorObj) {
+      const asciiDoc = selectedDoctorObj.name
+        .trim()
+        .replace(/[^a-zA-Z0-9\s_-]/g, '')
+        .trim()
+        .replace(/\s+/g, '_');
+      if (asciiDoc) {
+        doctorSuffix = `_Dr_${asciiDoc}`;
+      } else {
+        const idx = outgoingDoctors.findIndex(d => d.id === selectedDoctorObj.id);
+        doctorSuffix = idx >= 0 ? `_Doctor_${idx + 1}` : '_Selected_Doctor';
+      }
+    }
+
     const typeSlug: Record<AccountsReportType, string> = {
       case_accounts: 'HighCare_Case_Accounts_Report',
       revenues: 'HighCare_Revenues_Report',
       outgoings:
         selectedOutgoingCat === 'all'
           ? 'HighCare_Outgoings_Report'
-          : `HighCare_Outgoings_${outgoingEnSlugs[selectedOutgoingCat]}_Report`,
+          : `HighCare_Outgoings_${outgoingEnSlugs[selectedOutgoingCat]}${storeSuffix}${doctorSuffix}_Report`,
       profit_distribution: 'HighCare_Profit_Distribution_Report',
+      external_expenses: 'HighCare_External_Expenses_Report',
       comprehensive: 'HighCare_Comprehensive_Accounts_Report'
     };
 
     let caseSuffix = '';
-    if (selectedCase !== 'all') {
+    if (selectedCase !== 'all' && reportType !== 'external_expenses') {
       const asciiCase = selectedCase
         .trim()
         .replace(/[^a-zA-Z0-9\s_-]/g, '')
@@ -430,7 +577,12 @@ export default function AccountsReportPrint({
 
   const buildDefaultWhatsappText = () => {
     const periodText = dateFrom || dateTo ? `من ${dateFrom || 'البداية'} إلى ${dateTo || 'الآن'}` : 'كافة الفترات';
-    const caseText = selectedCase === 'all' ? 'جميع الحالات' : selectedCase;
+    const caseText =
+      reportType === 'external_expenses'
+        ? 'مصاريف خارجية عامة'
+        : selectedCase === 'all'
+          ? 'جميع الحالات'
+          : selectedCase;
     const companyTitle = settings?.companyName || 'هاي كير للخدمات الطبية';
 
     let summaryLine = '';
@@ -439,18 +591,27 @@ export default function AccountsReportPrint({
     } else if (reportType === 'revenues') {
       summaryLine = `عدد التحصيلات: ${filteredRevenues.length}\nإجمالي الإيرادات: ${formatNum(revenueTotals.total)} ج.م\n(نقدي: ${formatNum(revenueTotals.cash)} | انستا باي: ${formatNum(revenueTotals.instapay)} | محفظة: ${formatNum(revenueTotals.e_wallet)} | بنكي: ${formatNum(revenueTotals.bank_transfer)})`;
     } else if (reportType === 'outgoings') {
-      const catLabel = selectedOutgoingCat === 'all' ? 'جميع البنود' : OUTGOING_CATEGORY_LABELS[selectedOutgoingCat];
+      const catLabel =
+        selectedOutgoingCat === 'all'
+          ? 'جميع البنود'
+          : selectedOutgoingCat === 'treatment_stores' && selectedTreatmentStore !== 'all'
+            ? TREATMENT_STORE_LABELS[selectedTreatmentStore]
+            : selectedOutgoingCat === 'doctors' && selectedDoctorId !== 'all' && selectedDoctorObj
+              ? `أطباء — ${selectedDoctorObj.name}`
+              : OUTGOING_CATEGORY_LABELS[selectedOutgoingCat];
       summaryLine = `البند: ${catLabel}\nعدد السجلات: ${filteredOutgoings.length}\nإجمالي الخارج: ${formatNum(outgoingTotals.grandTotal)} ج.م`;
     } else if (reportType === 'profit_distribution') {
       summaryLine = `عدد السجلات: ${filteredProfitDistributions.length}\nإجمالي الأرباح الموزعة: ${formatNum(profitTotals.totalDistributed)} ج.م\n(د. مي: ${formatNum(profitTotals.drMai)} | د. إلهام: ${formatNum(profitTotals.drElham)} | د. هاني: ${formatNum(profitTotals.drHanySamir)} | متغير: ${formatNum(profitTotals.otherDoctor)})`;
+    } else if (reportType === 'external_expenses') {
+      summaryLine = `عدد السجلات: ${filteredExternalExpenses.length}\nإجمالي المصاريف الخارجية: ${formatNum(externalExpenseTotals.total)} ج.م\n(نقدي: ${formatNum(externalExpenseTotals.cash)} | انستا باي: ${formatNum(externalExpenseTotals.instapay)} | محفظة: ${formatNum(externalExpenseTotals.e_wallet)} | بنكي: ${formatNum(externalExpenseTotals.bank_transfer)})`;
     } else {
-      summaryLine = `• تكلفة التمريض: ${formatNum(caseTotals.cost)} ج.م\n• إجمالي الإيرادات: ${formatNum(revenueTotals.total)} ج.م\n• إجمالي الخارج: ${formatNum(outgoingTotals.grandTotal)} ج.م\n• توزيع الأرباح: ${formatNum(profitTotals.totalDistributed)} ج.م\n• الصافي النهائي: ${formatNum(netAfterAllCosts)} ج.م`;
+      summaryLine = `• تكلفة التمريض: ${formatNum(caseTotals.cost)} ج.م\n• إجمالي الإيرادات: ${formatNum(revenueTotals.total)} ج.م\n• إجمالي الخارج: ${formatNum(outgoingTotals.grandTotal)} ج.م\n• المصاريف الخارجية: ${formatNum(externalExpenseTotals.total)} ج.م\n• توزيع الأرباح: ${formatNum(profitTotals.totalDistributed)} ج.م\n• الصافي الشامل النهائي: ${formatNum(netAfterAllCostsAndExternal)} ج.م`;
     }
 
     return `${reportTitle} - ${companyTitle} 📄
 المرجع: ${refCode}
 التاريخ: ${todayStr}
-الحالة: ${caseText}
+${reportType === 'external_expenses' ? 'النطاق' : 'الحالة'}: ${caseText}
 الفترة: ${periodText}
 
 ${summaryLine}`;
@@ -635,7 +796,7 @@ ${summaryLine}`;
         </div>
 
         {/* Report Selector & Filters */}
-        <div className="pt-3 border-t border-slate-200/70 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="pt-3 border-t border-slate-200/70 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <div>
             <label className="block text-[11px] font-bold text-slate-600 mb-1 flex items-center gap-1">
               <Filter className="h-3 w-3 text-teal-600" />
@@ -651,6 +812,7 @@ ${summaryLine}`;
               <option value="revenues">2. تقرير قسم الإيرادات</option>
               <option value="outgoings">3. تقرير قسم الخارج</option>
               <option value="profit_distribution">4. تقرير توزيع الأرباح</option>
+              <option value="external_expenses">5. تقرير المصاريف الخارجية</option>
             </select>
           </div>
 
@@ -659,10 +821,19 @@ ${summaryLine}`;
               <label className="block text-[11px] font-bold text-slate-600 mb-1">بند الخارج</label>
               <select
                 value={selectedOutgoingCat}
-                onChange={e => setSelectedOutgoingCat(e.target.value as 'all' | OutgoingCategory)}
+                onChange={e => {
+                  const val = e.target.value as 'all' | OutgoingCategory;
+                  setSelectedOutgoingCat(val);
+                  if (val !== 'treatment_stores') {
+                    setSelectedTreatmentStore('all');
+                  }
+                  if (val !== 'doctors') {
+                    setSelectedDoctorId('all');
+                  }
+                }}
                 className="w-full px-3 py-2 glass-input rounded-xl text-xs font-bold focus:outline-none"
               >
-                <option value="all">جميع بنود الخارج (9 بنود)</option>
+                <option value="all">جميع بنود الخارج (10 بنود)</option>
                 {OUTGOING_CATEGORIES.map(c => (
                   <option key={c.value} value={c.value}>{c.label}</option>
                 ))}
@@ -670,19 +841,53 @@ ${summaryLine}`;
             </div>
           )}
 
-          <div>
-            <label className="block text-[11px] font-bold text-slate-600 mb-1">الحالة (اختياري)</label>
-            <select
-              value={selectedCase}
-              onChange={e => setSelectedCase(e.target.value)}
-              className="w-full px-3 py-2 glass-input rounded-xl text-xs focus:outline-none"
-            >
-              <option value="all">كل الحالات</option>
-              {allCaseNames.map(name => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
-          </div>
+          {reportType === 'outgoings' && selectedOutgoingCat === 'treatment_stores' && (
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 mb-1">مخزن العلاجات</label>
+              <select
+                value={selectedTreatmentStore}
+                onChange={e => setSelectedTreatmentStore(e.target.value as 'all' | TreatmentStoreKey)}
+                className="w-full px-3 py-2 glass-input rounded-xl text-xs font-bold focus:outline-none"
+              >
+                <option value="all">كل المخازن (يوسف + حسن + أخرى)</option>
+                {TREATMENT_STORES.map(store => (
+                  <option key={store.value} value={store.value}>{store.label}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {reportType === 'outgoings' && selectedOutgoingCat === 'doctors' && (
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 mb-1">الطبيب المسجل</label>
+              <select
+                value={selectedDoctorId}
+                onChange={e => setSelectedDoctorId(e.target.value)}
+                className="w-full px-3 py-2 glass-input rounded-xl text-xs font-bold focus:outline-none"
+              >
+                <option value="all">جميع الأطباء ({outgoingDoctors.length})</option>
+                {outgoingDoctors.map(doc => (
+                  <option key={doc.id} value={doc.id}>{doc.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {reportType !== 'external_expenses' && (
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 mb-1">الحالة (اختياري)</label>
+              <select
+                value={selectedCase}
+                onChange={e => setSelectedCase(e.target.value)}
+                className="w-full px-3 py-2 glass-input rounded-xl text-xs focus:outline-none"
+              >
+                <option value="all">كل الحالات</option>
+                {allCaseNames.map(name => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div>
             <label className="block text-[11px] font-bold text-slate-600 mb-1">من تاريخ</label>
@@ -836,10 +1041,14 @@ ${summaryLine}`;
                     {reportTitle}
                   </td>
                   <td style={{ backgroundColor: '#ecfdf5', fontWeight: 700, color: '#000000', padding: '8px 10px', border: '1px solid #059669', width: '16%', textAlign: 'center' }}>
-                    نطاق الحالة:
+                    {reportType === 'external_expenses' ? 'النطاق:' : 'نطاق الحالة:'}
                   </td>
                   <td style={{ padding: '8px 10px', fontWeight: 700, color: '#000000', border: '1px solid #059669', width: '34%', textAlign: 'center' }}>
-                    {selectedCase === 'all' ? 'جميع الحالات' : selectedCase}
+                    {reportType === 'external_expenses'
+                      ? 'المصاريف الخارجية العامة'
+                      : selectedCase === 'all'
+                        ? 'جميع الحالات'
+                        : selectedCase}
                   </td>
                 </tr>
                 <tr>
@@ -907,10 +1116,10 @@ ${summaryLine}`;
                   </tr>
                   <tr style={{ backgroundColor: '#ffffff' }}>
                     <td style={{ padding: '9px 12px', border: '1px solid #059669', fontWeight: 800, textAlign: 'center', color: '#000000' }}>
-                      3. قسم الخارج (9 بنود)
+                      3. قسم الخارج (10 بنود)
                     </td>
                     <td style={{ padding: '9px 12px', border: '1px solid #059669', textAlign: 'center', color: '#000000', fontWeight: 700 }}>
-                      {filteredOutgoings.length} بند مصروفات خارجية
+                      {filteredOutgoings.length} بند خارجي (يوسف: {formatNum(outgoingTotals.byTreatmentStore.youssef.total)} · حسن: {formatNum(outgoingTotals.byTreatmentStore.hassan.total)} · أخرى: {formatNum(outgoingTotals.byTreatmentStore.other.total)})
                     </td>
                     <td style={{ padding: '9px 12px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 800, color: '#000000' }}>
                       {formatNum(outgoingTotals.grandTotal)} ج.م
@@ -927,6 +1136,17 @@ ${summaryLine}`;
                       {formatNum(profitTotals.totalDistributed)} ج.م
                     </td>
                   </tr>
+                  <tr style={{ backgroundColor: '#ffffff' }}>
+                    <td style={{ padding: '9px 12px', border: '1px solid #059669', fontWeight: 800, textAlign: 'center', color: '#000000' }}>
+                      5. المصاريف الخارجية
+                    </td>
+                    <td style={{ padding: '9px 12px', border: '1px solid #059669', textAlign: 'center', color: '#000000', fontWeight: 700 }}>
+                      {filteredExternalExpenses.length} مصروف (نقدي: {formatNum(externalExpenseTotals.cash)} · انستا باي: {formatNum(externalExpenseTotals.instapay)} · محفظة: {formatNum(externalExpenseTotals.e_wallet)} · بنكي: {formatNum(externalExpenseTotals.bank_transfer)})
+                    </td>
+                    <td style={{ padding: '9px 12px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 800, color: '#000000' }}>
+                      {formatNum(externalExpenseTotals.total)} ج.م
+                    </td>
+                  </tr>
                   <tr style={{ backgroundColor: '#ecfdf5' }}>
                     <td style={{ padding: '10px 12px', border: '1px solid #059669', fontWeight: 900, textAlign: 'center', color: '#000000' }}>
                       الصافي (الإيرادات − الخارج)
@@ -938,15 +1158,26 @@ ${summaryLine}`;
                       {formatNum(netAfterOutgoings)} ج.م
                     </td>
                   </tr>
+                  <tr style={{ backgroundColor: '#f0fdf4' }}>
+                    <td style={{ padding: '10px 12px', border: '1px solid #059669', fontWeight: 900, textAlign: 'center', color: '#000000' }}>
+                      الصافي (الإيرادات − التمريض − الخارج)
+                    </td>
+                    <td style={{ padding: '10px 12px', border: '1px solid #059669', textAlign: 'center', color: '#000000', fontWeight: 700 }}>
+                      قبل خصم المصاريف الخارجية
+                    </td>
+                    <td style={{ padding: '10px 12px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 900, fontSize: '14px', color: '#047857' }}>
+                      {formatNum(netAfterAllCosts)} ج.م
+                    </td>
+                  </tr>
                   <tr style={{ backgroundColor: '#047857', color: '#ffffff' }}>
                     <td style={{ padding: '12px', border: '1px solid #047857', fontWeight: 900, textAlign: 'center', color: '#ffffff', fontSize: '14px' }}>
-                      الصافي النهائي (الإيرادات − التمريض − الخارج)
+                      الصافي الشامل النهائي (بعد المصاريف الخارجية)
                     </td>
                     <td style={{ padding: '12px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 700 }}>
-                      مقارنة التحصيل بمجموع تكاليف التمريض والخارج
+                      الإيرادات − (التمريض + الخارج + المصاريف الخارجية)
                     </td>
                     <td style={{ padding: '12px', border: '1px solid #047857', textAlign: 'center', fontFamily: 'monospace', fontWeight: 900, fontSize: '18px', color: '#ffffff' }}>
-                      {formatNum(netAfterAllCosts)} ج.م
+                      {formatNum(netAfterAllCostsAndExternal)} ج.م
                     </td>
                   </tr>
                 </tbody>
@@ -1109,7 +1340,7 @@ ${summaryLine}`;
                 {reportType === 'comprehensive' ? 'ثالثاً: كشف قسم الخارج (بنود المصروفات)' : 'ملخص وتفاصيل قسم الخارج'}
               </div>
 
-              {/* 9-Category Breakdown Table */}
+              {/* 10-Category Breakdown Table */}
               {(reportType === 'comprehensive' || selectedOutgoingCat === 'all') && (
                 <table
                   style={{
@@ -1143,6 +1374,75 @@ ${summaryLine}`;
                 </table>
               )}
 
+              {/* Split Summary for Treatment Stores (Youssef & Hassan) */}
+              {(reportType === 'comprehensive' || selectedOutgoingCat === 'all' || selectedOutgoingCat === 'treatment_stores') && (
+                <table
+                  style={{
+                    borderCollapse: 'collapse',
+                    border: '1px solid #059669',
+                    width: '100%',
+                    direction: 'rtl',
+                    fontSize: '11.5px',
+                    marginBottom: '14px'
+                  }}
+                >
+                  <thead>
+                    <tr style={{ backgroundColor: '#ecfdf5', color: '#000000' }}>
+                      <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>تفصيل مخازن العلاجات</th>
+                      <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>العدد</th>
+                      <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>الإجمالي (ج.م)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {TREATMENT_STORES.map((store, idx) => {
+                      const st = outgoingTotals.byTreatmentStore[store.value];
+                      return (
+                        <tr key={store.value} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f0fdf4' }}>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>{store.label}</td>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', color: '#000000' }}>{st.count}</td>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 800, color: '#047857' }}>{formatNum(st.total)} ج.م</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+
+              {/* Doctors Breakdown Table */}
+              {(reportType === 'comprehensive' || selectedOutgoingCat === 'all' || selectedOutgoingCat === 'doctors') &&
+                outgoingTotals.byDoctor.length > 0 && (
+                  <table
+                    style={{
+                      borderCollapse: 'collapse',
+                      border: '1px solid #059669',
+                      width: '100%',
+                      direction: 'rtl',
+                      fontSize: '11.5px',
+                      marginBottom: '14px'
+                    }}
+                  >
+                    <thead>
+                      <tr style={{ backgroundColor: '#ecfdf5', color: '#000000' }}>
+                        <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>تفصيل حسابات الأطباء</th>
+                        <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>عدد المعاملات</th>
+                        <th style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 800 }}>الإجمالي (ج.م)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {outgoingTotals.byDoctor.map((doc, idx) => (
+                        <tr key={doc.id} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f0fdf4' }}>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>
+                            {doc.name}
+                            {doc.specialty ? ` (${doc.specialty})` : ''}
+                          </td>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', color: '#000000' }}>{doc.count}</td>
+                          <td style={{ padding: '6px 10px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 800, color: '#047857' }}>{formatNum(doc.total)} ج.م</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+
               {/* Detailed Outgoing Records */}
               <table
                 style={{
@@ -1174,7 +1474,19 @@ ${summaryLine}`;
                     filteredOutgoings.map((item, idx) => (
                       <tr key={item.id} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f0fdf4' }}>
                         <td style={{ padding: '7px 6px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 700, color: '#000000' }}>{idx + 1}</td>
-                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>{OUTGOING_CATEGORY_LABELS[item.category]}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>
+                          {OUTGOING_CATEGORY_LABELS[item.category]}
+                          {item.category === 'treatment_stores' && item.storeName && (
+                            <span style={{ display: 'block', fontSize: '10px', color: '#047857', fontWeight: 700, marginTop: '2px' }}>
+                              {TREATMENT_STORE_LABELS[item.storeName]}
+                            </span>
+                          )}
+                          {item.category === 'doctors' && item.doctorName && (
+                            <span style={{ display: 'block', fontSize: '10px', color: '#047857', fontWeight: 700, marginTop: '2px' }}>
+                              {item.doctorName}
+                            </span>
+                          )}
+                        </td>
                         <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>{item.caseName}</td>
                         <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', color: '#000000' }}>{item.date}</td>
                         <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', color: '#000000' }}>{item.notes || '—'}</td>
@@ -1286,6 +1598,86 @@ ${summaryLine}`;
                       <tr style={{ backgroundColor: '#047857', color: '#ffffff' }}>
                         <td style={{ padding: '12px', border: '1px solid #047857', fontWeight: 900, fontSize: '14px', textAlign: 'center', color: '#ffffff' }}>إجمالي الأرباح الموزعة:</td>
                         <td style={{ padding: '12px', border: '1px solid #047857', fontWeight: 900, fontSize: '18px', fontFamily: 'monospace', textAlign: 'center', color: '#ffffff' }}>{formatNum(profitTotals.totalDistributed)} ج.م</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ================= SECTION 5 TABLE: EXTERNAL EXPENSES ================= */}
+          {(reportType === 'external_expenses' || reportType === 'comprehensive') && (
+            <div style={{ marginBottom: '26px' }}>
+              <div style={{ fontSize: '14px', fontWeight: 900, color: '#047857', marginBottom: '8px' }}>
+                {reportType === 'comprehensive' ? 'خامساً: كشف المصاريف الخارجية' : 'تفاصيل المصاريف الخارجية'}
+              </div>
+              <table
+                style={{
+                  borderCollapse: 'collapse',
+                  border: '1px solid #059669',
+                  width: '100%',
+                  direction: 'rtl',
+                  fontSize: '11.5px'
+                }}
+              >
+                <thead>
+                  <tr style={{ backgroundColor: '#047857', color: '#ffffff' }}>
+                    <th style={{ padding: '9px 6px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800, width: '5%' }}>م</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>بيان المصروف</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>جهة الصرف / المستفيد</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>طريقة الدفع</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>التاريخ</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>ملاحظات</th>
+                    <th style={{ padding: '9px 8px', border: '1px solid #047857', textAlign: 'center', color: '#ffffff', fontWeight: 800 }}>المبلغ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredExternalExpenses.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ padding: '14px', textAlign: 'center', color: '#64748b', border: '1px solid #059669' }}>
+                        لا توجد مصاريف خارجية مسجلة ضمن هذا النطاق
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredExternalExpenses.map((item, idx) => (
+                      <tr key={item.id} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f0fdf4' }}>
+                        <td style={{ padding: '7px 6px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 700, color: '#000000' }}>{idx + 1}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>{item.title}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 600, color: '#000000' }}>{item.recipientName || '—'}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontWeight: 700, color: '#000000' }}>{PAYMENT_METHOD_LABELS[item.paymentMethod]}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', color: '#000000' }}>{item.date}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', color: '#000000' }}>{item.notes || '—'}</td>
+                        <td style={{ padding: '7px 8px', border: '1px solid #059669', textAlign: 'center', fontFamily: 'monospace', fontWeight: 800, color: '#000000' }}>{formatNum(item.amount)} ج.م</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+
+              {reportType === 'external_expenses' && (
+                <div style={{ marginTop: '18px', display: 'flex', justifyContent: 'flex-end' }}>
+                  <table style={{ borderCollapse: 'collapse', border: '1px solid #059669', width: '380px', direction: 'rtl', fontSize: '12px' }}>
+                    <tbody>
+                      <tr>
+                        <td style={{ backgroundColor: '#ecfdf5', fontWeight: 700, color: '#000000', padding: '7px 12px', border: '1px solid #059669', textAlign: 'center' }}>نقدي:</td>
+                        <td style={{ padding: '7px 12px', textAlign: 'center', fontWeight: 700, fontFamily: 'monospace', color: '#000000', border: '1px solid #059669' }}>{formatNum(externalExpenseTotals.cash)} ج.م</td>
+                      </tr>
+                      <tr>
+                        <td style={{ backgroundColor: '#ecfdf5', fontWeight: 700, color: '#000000', padding: '7px 12px', border: '1px solid #059669', textAlign: 'center' }}>تحويل انستا باي:</td>
+                        <td style={{ padding: '7px 12px', textAlign: 'center', fontWeight: 700, fontFamily: 'monospace', color: '#000000', border: '1px solid #059669' }}>{formatNum(externalExpenseTotals.instapay)} ج.م</td>
+                      </tr>
+                      <tr>
+                        <td style={{ backgroundColor: '#ecfdf5', fontWeight: 700, color: '#000000', padding: '7px 12px', border: '1px solid #059669', textAlign: 'center' }}>محفظة الكترونية:</td>
+                        <td style={{ padding: '7px 12px', textAlign: 'center', fontWeight: 700, fontFamily: 'monospace', color: '#000000', border: '1px solid #059669' }}>{formatNum(externalExpenseTotals.e_wallet)} ج.م</td>
+                      </tr>
+                      <tr>
+                        <td style={{ backgroundColor: '#ecfdf5', fontWeight: 700, color: '#000000', padding: '7px 12px', border: '1px solid #059669', textAlign: 'center' }}>تحويل بنكي:</td>
+                        <td style={{ padding: '7px 12px', textAlign: 'center', fontWeight: 700, fontFamily: 'monospace', color: '#000000', border: '1px solid #059669' }}>{formatNum(externalExpenseTotals.bank_transfer)} ج.م</td>
+                      </tr>
+                      <tr style={{ backgroundColor: '#047857', color: '#ffffff' }}>
+                        <td style={{ padding: '12px', border: '1px solid #047857', fontWeight: 900, fontSize: '14px', textAlign: 'center', color: '#ffffff' }}>إجمالي المصاريف الخارجية:</td>
+                        <td style={{ padding: '12px', border: '1px solid #047857', fontWeight: 900, fontSize: '18px', fontFamily: 'monospace', textAlign: 'center', color: '#ffffff' }}>{formatNum(externalExpenseTotals.total)} ج.م</td>
                       </tr>
                     </tbody>
                   </table>

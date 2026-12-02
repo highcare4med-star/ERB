@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import crypto from 'crypto';
-import { db, hashPassword, User, Role, Customer, Service, Invoice, Settings, ActivityLog, CaseAccount, RevenueRecord, RevenuePaymentMethod, OutgoingRecord, OutgoingCategory, ProfitDistributionRecord } from './server/db.ts';
+import { db, hashPassword, User, Role, Customer, Service, Invoice, Settings, ActivityLog, CaseAccount, RevenueRecord, RevenuePaymentMethod, OutgoingRecord, OutgoingCategory, TreatmentStoreKey, OutgoingDoctor, ProfitDistributionRecord, ExternalExpenseRecord } from './server/db.ts';
 
 const app = express();
 const PORT = 3000;
@@ -1110,6 +1110,7 @@ const VALID_OUTGOING_CATEGORIES: OutgoingCategory[] = [
   'supplies',
   'pharmacy_meds',
   'labs',
+  'radiology',
   'doctors',
   'devices',
   'ambulance_blood',
@@ -1117,13 +1118,98 @@ const VALID_OUTGOING_CATEGORIES: OutgoingCategory[] = [
   'physiotherapy',
   'treatment_stores'
 ];
+const VALID_TREATMENT_STORES: TreatmentStoreKey[] = ['youssef', 'hassan', 'other'];
+
+// Registered Outgoing Doctors (الأطباء الأساسيين في بند الأطباء)
+app.get('/api/accounts/doctors', requireAuth, requireAccountsAccess, (_req, res) => {
+  res.json(db.getOutgoingDoctors());
+});
+
+app.post('/api/accounts/doctors', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { name, specialty, phone, notes } = req.body;
+  const { ip, ua } = getRequestMeta(req);
+
+  if (typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: 'يرجى إدخال اسم الطبيب' });
+  }
+  const cleanName = name.trim();
+  const duplicate = db.getOutgoingDoctorByName(cleanName);
+  if (duplicate) {
+    return res.status(400).json({ error: 'هذا الطبيب مسجل بالفعل في قائمة الأطباء الأساسيين' });
+  }
+
+  const record: OutgoingDoctor = {
+    id: `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    name: cleanName,
+    specialty: typeof specialty === 'string' ? specialty.trim() : '',
+    phone: typeof phone === 'string' ? phone.trim() : '',
+    notes: typeof notes === 'string' ? notes.trim() : '',
+    createdBy: req.user.username,
+    createdAt: new Date().toISOString()
+  };
+
+  const saved = db.saveOutgoingDoctor(record, req.user.username, ip, ua);
+  res.json(saved);
+});
+
+app.put('/api/accounts/doctors/:id', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { id } = req.params;
+  const { name, specialty, phone, notes } = req.body;
+  const { ip, ua } = getRequestMeta(req);
+
+  const existing = db.getOutgoingDoctorById(id);
+  if (!existing) {
+    return res.status(404).json({ error: 'سجل الطبيب غير موجود' });
+  }
+
+  const nextName = typeof name === 'string' ? name.trim() : existing.name;
+  if (!nextName) {
+    return res.status(400).json({ error: 'يرجى إدخال اسم الطبيب' });
+  }
+  const duplicate = db.getOutgoingDoctorByName(nextName);
+  if (duplicate && duplicate.id !== id) {
+    return res.status(400).json({ error: 'يوجد طبيب آخر مسجل بنفس هذا الاسم' });
+  }
+
+  const updated: OutgoingDoctor = {
+    ...existing,
+    name: nextName,
+    specialty: specialty !== undefined ? (typeof specialty === 'string' ? specialty.trim() : '') : existing.specialty,
+    phone: phone !== undefined ? (typeof phone === 'string' ? phone.trim() : '') : existing.phone,
+    notes: notes !== undefined ? (typeof notes === 'string' ? notes.trim() : '') : existing.notes
+  };
+
+  const saved = db.saveOutgoingDoctor(updated, req.user.username, ip, ua);
+  res.json(saved);
+});
+
+app.delete('/api/accounts/doctors/:id', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { id } = req.params;
+  const { ip, ua } = getRequestMeta(req);
+
+  try {
+    const deleted = db.deleteOutgoingDoctor(id, req.user.username, ip, ua);
+    if (!deleted) {
+      return res.status(404).json({ error: 'سجل الطبيب غير موجود' });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'تعذر حذف الطبيب' });
+  }
+});
 
 app.get('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req, res) => {
-  const { category, search, startDate, endDate } = req.query;
+  const { category, storeName, doctorId, search, startDate, endDate } = req.query;
   let list = db.getOutgoings();
 
   if (category && typeof category === 'string' && category !== 'all') {
     list = list.filter(o => o.category === category);
+  }
+  if (storeName && typeof storeName === 'string' && storeName !== 'all') {
+    list = list.filter(o => o.storeName === storeName);
+  }
+  if (doctorId && typeof doctorId === 'string' && doctorId !== 'all') {
+    list = list.filter(o => o.doctorId === doctorId);
   }
   if (startDate && typeof startDate === 'string') {
     list = list.filter(o => o.date >= startDate);
@@ -1135,6 +1221,7 @@ app.get('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req, res
     const q = search.toLowerCase().trim();
     list = list.filter(o =>
       o.caseName.toLowerCase().includes(q) ||
+      (o.doctorName && o.doctorName.toLowerCase().includes(q)) ||
       (o.notes && o.notes.toLowerCase().includes(q))
     );
   }
@@ -1143,11 +1230,22 @@ app.get('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req, res
 });
 
 app.post('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req: any, res) => {
-  const { category, caseName, caseAccountId, date, amount, notes } = req.body;
+  const { category, storeName, doctorId, caseName, caseAccountId, date, amount, notes } = req.body;
   const { ip, ua } = getRequestMeta(req);
 
   if (!VALID_OUTGOING_CATEGORIES.includes(category)) {
     return res.status(400).json({ error: 'نوع البند غير صالح' });
+  }
+  if (category === 'treatment_stores' && !VALID_TREATMENT_STORES.includes(storeName)) {
+    return res.status(400).json({ error: 'يرجى اختيار مخزن العلاجات (مخزن علاجات يوسف أو مخزن علاجات حسن أو مخازن علاجات أخرى)' });
+  }
+  let resolvedDoctor: OutgoingDoctor | undefined;
+  if (category === 'doctors') {
+    const cleanDoctorId = typeof doctorId === 'string' ? doctorId.trim() : '';
+    resolvedDoctor = cleanDoctorId ? db.getOutgoingDoctorById(cleanDoctorId) : undefined;
+    if (!resolvedDoctor) {
+      return res.status(400).json({ error: 'يرجى اختيار الطبيب المسجل أو إضافته أولاً' });
+    }
   }
   if (typeof caseName !== 'string' || !caseName.trim()) {
     return res.status(400).json({ error: 'يرجى إدخال اسم الحالة' });
@@ -1163,6 +1261,9 @@ app.post('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req: an
   const record: OutgoingRecord = {
     id: `out-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     category,
+    storeName: category === 'treatment_stores' ? storeName : undefined,
+    doctorId: category === 'doctors' && resolvedDoctor ? resolvedDoctor.id : undefined,
+    doctorName: category === 'doctors' && resolvedDoctor ? resolvedDoctor.name : undefined,
     caseName: caseName.trim(),
     caseAccountId: typeof caseAccountId === 'string' && caseAccountId.trim() ? caseAccountId.trim() : undefined,
     date,
@@ -1178,7 +1279,7 @@ app.post('/api/accounts/outgoings', requireAuth, requireAccountsAccess, (req: an
 
 app.put('/api/accounts/outgoings/:id', requireAuth, requireAccountsAccess, (req: any, res) => {
   const { id } = req.params;
-  const { category, caseName, caseAccountId, date, amount, notes } = req.body;
+  const { category, storeName, doctorId, caseName, caseAccountId, date, amount, notes } = req.body;
   const { ip, ua } = getRequestMeta(req);
 
   const existing = db.getOutgoingById(id);
@@ -1187,12 +1288,30 @@ app.put('/api/accounts/outgoings/:id', requireAuth, requireAccountsAccess, (req:
   }
 
   const nextCategory = category !== undefined ? category : existing.category;
+  const nextStoreName =
+    nextCategory === 'treatment_stores'
+      ? (storeName !== undefined ? storeName : existing.storeName)
+      : undefined;
   const nextCaseName = typeof caseName === 'string' ? caseName.trim() : existing.caseName;
   const nextDate = date !== undefined ? date : existing.date;
   const nextAmount = amount !== undefined ? Number(amount) : existing.amount;
 
   if (!VALID_OUTGOING_CATEGORIES.includes(nextCategory)) {
     return res.status(400).json({ error: 'نوع البند غير صالح' });
+  }
+  if (nextCategory === 'treatment_stores' && !VALID_TREATMENT_STORES.includes(nextStoreName)) {
+    return res.status(400).json({ error: 'يرجى اختيار مخزن العلاجات (مخزن علاجات يوسف أو مخزن علاجات حسن أو مخازن علاجات أخرى)' });
+  }
+  let resolvedDoctor: OutgoingDoctor | undefined;
+  if (nextCategory === 'doctors') {
+    const targetDoctorId =
+      doctorId !== undefined
+        ? (typeof doctorId === 'string' ? doctorId.trim() : '')
+        : (existing.doctorId || '');
+    resolvedDoctor = targetDoctorId ? db.getOutgoingDoctorById(targetDoctorId) : undefined;
+    if (!resolvedDoctor) {
+      return res.status(400).json({ error: 'يرجى اختيار الطبيب المسجل أو إضافته أولاً' });
+    }
   }
   if (!nextCaseName) {
     return res.status(400).json({ error: 'يرجى إدخال اسم الحالة' });
@@ -1207,6 +1326,9 @@ app.put('/api/accounts/outgoings/:id', requireAuth, requireAccountsAccess, (req:
   const updated: OutgoingRecord = {
     ...existing,
     category: nextCategory,
+    storeName: nextStoreName,
+    doctorId: nextCategory === 'doctors' && resolvedDoctor ? resolvedDoctor.id : undefined,
+    doctorName: nextCategory === 'doctors' && resolvedDoctor ? resolvedDoctor.name : undefined,
     caseName: nextCaseName,
     caseAccountId: caseAccountId !== undefined
       ? (typeof caseAccountId === 'string' && caseAccountId.trim() ? caseAccountId.trim() : undefined)
@@ -1419,6 +1541,123 @@ app.delete('/api/accounts/profit-distributions/:id', requireAuth, requireAccount
   const deleted = db.deleteProfitDistribution(id, req.user.username, ip, ua);
   if (!deleted) {
     return res.status(404).json({ error: 'سجل توزيع الأرباح غير موجود' });
+  }
+  res.json({ success: true });
+});
+
+// External Expenses / Section 5 Endpoints (مصاريف خارجية)
+app.get('/api/accounts/external-expenses', requireAuth, requireAccountsAccess, (req, res) => {
+  const { search, paymentMethod, startDate, endDate } = req.query;
+  let list = db.getExternalExpenses();
+
+  if (paymentMethod && typeof paymentMethod === 'string' && paymentMethod !== 'all') {
+    list = list.filter(e => e.paymentMethod === paymentMethod);
+  }
+  if (startDate && typeof startDate === 'string') {
+    list = list.filter(e => e.date >= startDate);
+  }
+  if (endDate && typeof endDate === 'string') {
+    list = list.filter(e => e.date <= endDate);
+  }
+  if (search && typeof search === 'string') {
+    const q = search.toLowerCase().trim();
+    list = list.filter(e =>
+      e.title.toLowerCase().includes(q) ||
+      (e.recipientName && e.recipientName.toLowerCase().includes(q)) ||
+      (e.notes && e.notes.toLowerCase().includes(q))
+    );
+  }
+
+  res.json(list);
+});
+
+app.post('/api/accounts/external-expenses', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { title, recipientName, paymentMethod, date, amount, notes } = req.body;
+  const { ip, ua } = getRequestMeta(req);
+
+  if (typeof title !== 'string' || !title.trim()) {
+    return res.status(400).json({ error: 'يرجى إدخال اسم المصروف أو البيان' });
+  }
+  const methodValue: RevenuePaymentMethod = paymentMethod || 'cash';
+  if (!VALID_PAYMENT_METHODS.includes(methodValue)) {
+    return res.status(400).json({ error: 'طريقة الدفع غير صالحة' });
+  }
+  if (!isValidIsoDate(date)) {
+    return res.status(400).json({ error: 'يرجى إدخال تاريخ صحيح' });
+  }
+  const amountNum = Number(amount);
+  if (!Number.isFinite(amountNum) || amountNum <= 0) {
+    return res.status(400).json({ error: 'المبلغ يجب أن يكون رقماً أكبر من الصفر' });
+  }
+
+  const record: ExternalExpenseRecord = {
+    id: `extexp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    title: title.trim(),
+    recipientName: typeof recipientName === 'string' ? recipientName.trim() : '',
+    paymentMethod: methodValue,
+    date,
+    amount: Math.round(amountNum * 100) / 100,
+    notes: typeof notes === 'string' ? notes.trim() : '',
+    createdBy: req.user.username,
+    createdAt: new Date().toISOString()
+  };
+
+  const saved = db.saveExternalExpense(record, req.user.username, ip, ua);
+  res.json(saved);
+});
+
+app.put('/api/accounts/external-expenses/:id', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { id } = req.params;
+  const { title, recipientName, paymentMethod, date, amount, notes } = req.body;
+  const { ip, ua } = getRequestMeta(req);
+
+  const existing = db.getExternalExpenseById(id);
+  if (!existing) {
+    return res.status(404).json({ error: 'سجل المصروف الخارجي غير موجود' });
+  }
+
+  const nextTitle = typeof title === 'string' ? title.trim() : existing.title;
+  const nextRecipient = recipientName !== undefined
+    ? (typeof recipientName === 'string' ? recipientName.trim() : '')
+    : existing.recipientName;
+  const nextMethod = paymentMethod !== undefined ? paymentMethod : existing.paymentMethod;
+  const nextDate = date !== undefined ? date : existing.date;
+  const nextAmount = amount !== undefined ? Number(amount) : existing.amount;
+
+  if (!nextTitle) {
+    return res.status(400).json({ error: 'يرجى إدخال اسم المصروف أو البيان' });
+  }
+  if (!VALID_PAYMENT_METHODS.includes(nextMethod)) {
+    return res.status(400).json({ error: 'طريقة الدفع غير صالحة' });
+  }
+  if (!isValidIsoDate(nextDate)) {
+    return res.status(400).json({ error: 'يرجى إدخال تاريخ صحيح' });
+  }
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    return res.status(400).json({ error: 'المبلغ يجب أن يكون رقماً أكبر من الصفر' });
+  }
+
+  const updated: ExternalExpenseRecord = {
+    ...existing,
+    title: nextTitle,
+    recipientName: nextRecipient,
+    paymentMethod: nextMethod,
+    date: nextDate,
+    amount: Math.round(nextAmount * 100) / 100,
+    notes: notes !== undefined ? (typeof notes === 'string' ? notes.trim() : '') : existing.notes
+  };
+
+  const saved = db.saveExternalExpense(updated, req.user.username, ip, ua);
+  res.json(saved);
+});
+
+app.delete('/api/accounts/external-expenses/:id', requireAuth, requireAccountsAccess, (req: any, res) => {
+  const { id } = req.params;
+  const { ip, ua } = getRequestMeta(req);
+
+  const deleted = db.deleteExternalExpense(id, req.user.username, ip, ua);
+  if (!deleted) {
+    return res.status(404).json({ error: 'سجل المصروف الخارجي غير موجود' });
   }
   res.json({ success: true });
 });

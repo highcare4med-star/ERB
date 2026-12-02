@@ -125,6 +125,7 @@ export type OutgoingCategory =
   | 'supplies'
   | 'pharmacy_meds'
   | 'labs'
+  | 'radiology'
   | 'doctors'
   | 'devices'
   | 'ambulance_blood'
@@ -132,9 +133,24 @@ export type OutgoingCategory =
   | 'physiotherapy'
   | 'treatment_stores';
 
+export type TreatmentStoreKey = 'youssef' | 'hassan' | 'other';
+
+export interface OutgoingDoctor {
+  id: string;
+  name: string;
+  specialty?: string;
+  phone?: string;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface OutgoingRecord {
   id: string;
   category: OutgoingCategory;
+  storeName?: TreatmentStoreKey;
+  doctorId?: string;
+  doctorName?: string;
   caseName: string;
   caseAccountId?: string;
   date: string;
@@ -156,6 +172,18 @@ export interface ProfitDistributionRecord {
   otherDoctorName: string;
   otherDoctorAmount: number;
   totalDistributed: number;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ExternalExpenseRecord {
+  id: string;
+  title: string;
+  recipientName: string;
+  paymentMethod: RevenuePaymentMethod;
+  date: string;
+  amount: number;
   notes?: string;
   createdBy: string;
   createdAt: string;
