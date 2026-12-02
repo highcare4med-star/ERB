@@ -19,11 +19,12 @@ import {
   Globe,
   Printer,
   RefreshCw,
-  Wallet
+  Wallet,
+  Cloud
 } from 'lucide-react';
 
 // Import Types
-import { AppState, Invoice, Settings } from './types';
+import { AppState, Invoice, DriveBackupConfig } from './types';
 
 // Import Subcomponents
 import Login from './components/Login';
@@ -37,6 +38,15 @@ import SettingsForm from './components/SettingsForm';
 import AuditLogs from './components/AuditLogs';
 import InvoicePrint from './components/InvoicePrint';
 import AccountsManagement from './components/AccountsManagement';
+import GoogleSignInButton from './components/GoogleSignInButton';
+import {
+  subscribeDriveAuthState,
+  runAutoDailyDriveBackup,
+  googleDriveSignIn,
+  fetchAppDriveBackupConfig,
+  saveAppDriveBackupConfig,
+  getCairoDateString,
+} from './services/googleDriveBackup';
 
 export default function App() {
   // Session & Auth state
@@ -63,8 +73,16 @@ export default function App() {
   // Toast notifications state
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
+  // Google Drive Daily Auto-Backup State
+  const [driveHasToken, setDriveHasToken] = useState(false);
+  const [driveConfig, setDriveConfig] = useState<DriveBackupConfig | null>(null);
+  const [driveNeedsAuth, setDriveNeedsAuth] = useState(false);
+  const [drivePromptDismissed, setDrivePromptDismissed] = useState(false);
+  const [driveBannerSigningIn, setDriveBannerSigningIn] = useState(false);
+
   // Helper permissions (computed safely at top level)
   const perms = session?.permissions || [];
+  const canManageSettings = Boolean(session && perms.includes('manage_settings'));
   const canAccessAccounts =
     Boolean(session && (session.roleId === 'admin' || session.roleId === 'company_manager') && perms.includes('manage_accounts'));
 
@@ -134,6 +152,114 @@ export default function App() {
       setActiveTab(getDefaultTab(perms, session.roleId));
     }
   }, [session, token, publicPrintId, authChecked, activeTab, perms.join(','), canAccessAccounts]);
+
+  // Subscribe to in-memory Google Drive OAuth token changes
+  useEffect(() => {
+    if (!canManageSettings || publicPrintId) {
+      setDriveHasToken(false);
+      return;
+    }
+    return subscribeDriveAuthState((snapshot) => {
+      setDriveHasToken(snapshot.hasToken);
+    });
+  }, [canManageSettings, publicPrintId]);
+
+  // Listen to Drive config updates emitted by SettingsForm or auto-backup service
+  useEffect(() => {
+    if (!canManageSettings || !token || publicPrintId) return;
+
+    const handleUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<DriveBackupConfig>).detail;
+      if (detail) {
+        setDriveConfig(detail);
+        const today = detail.todayDate || getCairoDateString();
+        if (!detail.enabled || detail.lastBackupDate === today) {
+          setDriveNeedsAuth(false);
+        }
+      }
+    };
+
+    window.addEventListener('hicare-drive-backup-updated', handleUpdated);
+    return () => window.removeEventListener('hicare-drive-backup-updated', handleUpdated);
+  }, [canManageSettings, token, publicPrintId]);
+
+  // Daily automatic Google Drive backup runner (on load, token acquisition, focus, and every 15 mins)
+  useEffect(() => {
+    if (!canManageSettings || !token || publicPrintId || !authChecked) return;
+
+    let cancelled = false;
+
+    const checkAndRunBackup = async () => {
+      try {
+        const res = await runAutoDailyDriveBackup(token);
+        if (cancelled) return;
+        if (res.config) {
+          setDriveConfig(res.config);
+        }
+        if (res.status === 'uploaded') {
+          setDriveNeedsAuth(false);
+          showToast(`تم رفع النسخة الاحتياطية اليومية تلقائياً إلى Google Drive (${res.fileName || ''})`, 'success');
+        } else if (
+          res.status === 'already_backed_up' ||
+          res.status === 'already_exists_on_drive' ||
+          res.status === 'disabled' ||
+          res.status === 'waiting_for_schedule'
+        ) {
+          setDriveNeedsAuth(false);
+        } else if (res.status === 'needs_auth') {
+          setDriveNeedsAuth(true);
+        }
+      } catch {
+        if (!cancelled) {
+          // Fallback to reading config
+          fetchAppDriveBackupConfig(token).then((cfg) => {
+            if (!cancelled) setDriveConfig(cfg);
+          }).catch(() => {});
+        }
+      }
+    };
+
+    checkAndRunBackup();
+
+    const onFocus = () => {
+      checkAndRunBackup();
+    };
+    window.addEventListener('focus', onFocus);
+    const intervalId = window.setInterval(checkAndRunBackup, 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [canManageSettings, token, publicPrintId, authChecked, driveHasToken]);
+
+  const handleBannerDriveSignIn = async () => {
+    if (!token) return;
+    setDriveBannerSigningIn(true);
+    try {
+      const authRes = await googleDriveSignIn();
+      await saveAppDriveBackupConfig(token, { googleEmail: authRes.email }).catch(() => {});
+      const backupRes = await runAutoDailyDriveBackup(token);
+      if (backupRes.config) setDriveConfig(backupRes.config);
+      if (backupRes.status === 'uploaded') {
+        setDriveNeedsAuth(false);
+        showToast(`تم الربط ورفع النسخة الاحتياطية اليومية إلى Google Drive (${backupRes.fileName || ''})`, 'success');
+      } else if (backupRes.status === 'already_backed_up' || backupRes.status === 'already_exists_on_drive') {
+        setDriveNeedsAuth(false);
+        showToast('تم ربط Google Drive بنجاح — نسخة اليوم مرفوعة بالفعل.', 'success');
+      } else if (backupRes.status === 'error') {
+        showToast(backupRes.error || 'تم ربط الحساب ولكن تعذر رفع النسخة تلقائياً', 'error');
+      } else {
+        setDriveNeedsAuth(false);
+        showToast('تم ربط حساب Google Drive بنجاح!', 'success');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'تعذر إتمام تسجيل الدخول إلى Google Drive', 'error');
+    } finally {
+      setDriveBannerSigningIn(false);
+    }
+  };
 
   const fetchPublicInvoice = async (invoiceId: string) => {
     setPublicLoading(true);
@@ -454,6 +580,47 @@ export default function App() {
 
         {/* Primary Tab Content Routing Screen */}
         <main className="flex-1 p-6 sm:p-8 overflow-y-auto print:p-0 print:m-0">
+          {canManageSettings &&
+            driveConfig?.enabled &&
+            driveNeedsAuth &&
+            !drivePromptDismissed &&
+            activeTab !== 'settings' &&
+            !viewingInvoice &&
+            !editingInvoice && (
+              <div className="mb-5 bg-white/90 backdrop-blur-md border border-teal-200 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 print:hidden">
+                <div className="flex items-start sm:items-center gap-3">
+                  <div className="h-9 w-9 rounded-xl bg-teal-50 text-teal-600 border border-teal-200 flex items-center justify-center shrink-0">
+                    <Cloud className="h-5 w-5" />
+                  </div>
+                  <div className="text-xs leading-relaxed">
+                    <div className="font-bold text-slate-900">
+                      النسخة الاحتياطية اليومية على Google Drive جاهزة للرفع
+                    </div>
+                    <div className="text-slate-600 mt-0.5">
+                      سجّل الدخول بحساب Google لرفع نسخة اليوم ({driveConfig.todayDate || getCairoDateString()}) تلقائياً إلى مجلد{' '}
+                      <span className="font-semibold text-teal-700">{driveConfig.folderName}</span>.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                  <GoogleSignInButton
+                    compact
+                    loading={driveBannerSigningIn}
+                    onClick={handleBannerDriveSignIn}
+                    label="Sign in with Google"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setDrivePromptDismissed(true)}
+                    className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
+                    title="إخفاء التنبيه مؤقتاً"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           <AnimatePresence mode="wait">
             {viewingInvoice ? (
               <motion.div

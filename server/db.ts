@@ -201,6 +201,20 @@ export interface ExternalExpenseRecord {
   createdAt: string;
 }
 
+export interface DriveBackupConfig {
+  enabled: boolean;
+  folderName: string;
+  backupTime: string;
+  folderId?: string | null;
+  lastBackupDate?: string | null;
+  lastBackupAt?: string | null;
+  lastBackupFileId?: string | null;
+  lastBackupFileName?: string | null;
+  lastBackupBy?: string | null;
+  googleEmail?: string | null;
+  lastError?: string | null;
+}
+
 export interface DatabaseSchema {
   users: User[];
   roles: Role[];
@@ -865,7 +879,30 @@ export class SQLiteDatabase {
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS drive_backup_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        folder_name TEXT NOT NULL DEFAULT 'HighCare Backups',
+        backup_time TEXT NOT NULL DEFAULT '04:00',
+        folder_id TEXT,
+        last_backup_date TEXT,
+        last_backup_at TEXT,
+        last_backup_file_id TEXT,
+        last_backup_file_name TEXT,
+        last_backup_by TEXT,
+        google_email TEXT,
+        last_error TEXT
+      );
+
+      INSERT OR IGNORE INTO drive_backup_settings (id, enabled, folder_name, backup_time)
+      VALUES (1, 1, 'HighCare Backups', '04:00');
     `);
+
+    // Safe column migration for drive_backup_settings
+    try {
+      this.db.exec("ALTER TABLE drive_backup_settings ADD COLUMN backup_time TEXT NOT NULL DEFAULT '04:00';");
+    } catch (e) {}
 
     // Safe column migration for outgoings table (treatment stores & doctors)
     try {
@@ -2785,6 +2822,193 @@ export class SQLiteDatabase {
       ua
     );
     return true;
+  }
+
+  // --- Google Drive Daily Auto-Backup Configuration ---
+  public getDriveBackupConfig(): DriveBackupConfig {
+    const row = this.queryOne<any>('SELECT * FROM drive_backup_settings WHERE id = 1');
+    if (!row) {
+      this.run(
+        "INSERT OR IGNORE INTO drive_backup_settings (id, enabled, folder_name, backup_time) VALUES (1, 1, 'HighCare Backups', '04:00')"
+      );
+      this.save();
+      return {
+        enabled: true,
+        folderName: 'HighCare Backups',
+        backupTime: '04:00',
+        folderId: null,
+        lastBackupDate: null,
+        lastBackupAt: null,
+        lastBackupFileId: null,
+        lastBackupFileName: null,
+        lastBackupBy: null,
+        googleEmail: null,
+        lastError: null
+      };
+    }
+
+    return {
+      enabled: row.enabled === 1 || row.enabled === true,
+      folderName: row.folder_name || 'HighCare Backups',
+      backupTime: row.backup_time || '04:00',
+      folderId: row.folder_id || null,
+      lastBackupDate: row.last_backup_date || null,
+      lastBackupAt: row.last_backup_at || null,
+      lastBackupFileId: row.last_backup_file_id || null,
+      lastBackupFileName: row.last_backup_file_name || null,
+      lastBackupBy: row.last_backup_by || null,
+      googleEmail: row.google_email || null,
+      lastError: row.last_error || null
+    };
+  }
+
+  public saveDriveBackupConfig(
+    update: {
+      enabled?: boolean;
+      folderName?: string;
+      backupTime?: string;
+      folderId?: string | null;
+      googleEmail?: string | null;
+    },
+    executor: string,
+    ip: string,
+    ua: string
+  ): DriveBackupConfig {
+    const current = this.getDriveBackupConfig();
+    const nextEnabled = update.enabled !== undefined ? Boolean(update.enabled) : current.enabled;
+    const nextFolderName =
+      update.folderName !== undefined && update.folderName.trim()
+        ? update.folderName.trim()
+        : current.folderName;
+    const nextBackupTime =
+      update.backupTime !== undefined && /^([01]\d|2[0-3]):[0-5]\d$/.test(update.backupTime)
+        ? update.backupTime
+        : current.backupTime || '04:00';
+    const folderNameChanged = nextFolderName !== current.folderName;
+    const timeChanged = nextBackupTime !== current.backupTime;
+    const nextFolderId =
+      update.folderId !== undefined
+        ? update.folderId
+        : folderNameChanged
+          ? null
+          : current.folderId ?? null;
+    const nextGoogleEmail =
+      update.googleEmail !== undefined ? update.googleEmail : current.googleEmail ?? null;
+
+    this.run(
+      `INSERT OR REPLACE INTO drive_backup_settings (
+        id, enabled, folder_name, backup_time, folder_id,
+        last_backup_date, last_backup_at, last_backup_file_id, last_backup_file_name,
+        last_backup_by, google_email, last_error
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        nextEnabled ? 1 : 0,
+        nextFolderName,
+        nextBackupTime,
+        nextFolderId,
+        current.lastBackupDate ?? null,
+        current.lastBackupAt ?? null,
+        current.lastBackupFileId ?? null,
+        current.lastBackupFileName ?? null,
+        current.lastBackupBy ?? null,
+        nextGoogleEmail,
+        null
+      ]
+    );
+    this.save();
+
+    if (update.enabled !== undefined || folderNameChanged || timeChanged) {
+      this.logActivity(
+        executor,
+        'تحديث إعدادات النسخ الاحتياطي التلقائي',
+        `تم ${nextEnabled ? 'تفعيل' : 'إيقاف'} النسخ الاحتياطي التلقائي اليومي على Google Drive (المجلد: ${nextFolderName}، الموعد: ${nextBackupTime})`,
+        ip,
+        ua
+      );
+    }
+
+    return this.getDriveBackupConfig();
+  }
+
+  public recordDriveBackupSuccess(
+    params: {
+      date: string;
+      fileId: string;
+      fileName: string;
+      folderId?: string | null;
+      googleEmail?: string | null;
+      mode: 'auto' | 'manual' | 'sync';
+    },
+    executor: string,
+    ip: string,
+    ua: string
+  ): DriveBackupConfig {
+    const current = this.getDriveBackupConfig();
+    const nowIso = new Date().toISOString();
+
+    this.run(
+      `INSERT OR REPLACE INTO drive_backup_settings (
+        id, enabled, folder_name, backup_time, folder_id,
+        last_backup_date, last_backup_at, last_backup_file_id, last_backup_file_name,
+        last_backup_by, google_email, last_error
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        current.enabled ? 1 : 0,
+        current.folderName,
+        current.backupTime || '04:00',
+        params.folderId !== undefined ? params.folderId : current.folderId ?? null,
+        params.date,
+        nowIso,
+        params.fileId,
+        params.fileName,
+        executor,
+        params.googleEmail !== undefined ? params.googleEmail : current.googleEmail ?? null,
+        null
+      ]
+    );
+    this.save();
+
+    if (params.mode !== 'sync') {
+      const actionLabel =
+        params.mode === 'auto'
+          ? 'نسخ احتياطي تلقائي على Google Drive'
+          : 'رفع نسخة احتياطية على Google Drive';
+      this.logActivity(
+        executor,
+        actionLabel,
+        `تم رفع النسخة الاحتياطية (${params.fileName}) بنجاح ليوم ${params.date} على Google Drive`,
+        ip,
+        ua
+      );
+    }
+
+    return this.getDriveBackupConfig();
+  }
+
+  public recordDriveBackupError(errorMessage: string): DriveBackupConfig {
+    const current = this.getDriveBackupConfig();
+    this.run(
+      `INSERT OR REPLACE INTO drive_backup_settings (
+        id, enabled, folder_name, backup_time, folder_id,
+        last_backup_date, last_backup_at, last_backup_file_id, last_backup_file_name,
+        last_backup_by, google_email, last_error
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        current.enabled ? 1 : 0,
+        current.folderName,
+        current.backupTime || '04:00',
+        current.folderId ?? null,
+        current.lastBackupDate ?? null,
+        current.lastBackupAt ?? null,
+        current.lastBackupFileId ?? null,
+        current.lastBackupFileName ?? null,
+        current.lastBackupBy ?? null,
+        current.googleEmail ?? null,
+        errorMessage
+      ]
+    );
+    this.save();
+    return this.getDriveBackupConfig();
   }
 
   // --- Full Database Backup & Restore Operations ---

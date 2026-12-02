@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import crypto from 'crypto';
-import { db, hashPassword, User, Role, Customer, Service, Invoice, Settings, ActivityLog, CaseAccount, RevenueRecord, RevenuePaymentMethod, OutgoingRecord, OutgoingCategory, TreatmentStoreKey, OutgoingDoctor, ProfitDistributionRecord, ExternalExpenseRecord } from './server/db.ts';
+import { db, hashPassword, User, Role, Customer, Service, Invoice, Settings, ActivityLog, CaseAccount, RevenueRecord, RevenuePaymentMethod, OutgoingRecord, OutgoingCategory, TreatmentStoreKey, OutgoingDoctor, ProfitDistributionRecord, ExternalExpenseRecord, DriveBackupConfig } from './server/db.ts';
 
 const app = express();
 const PORT = 3000;
@@ -796,25 +796,136 @@ app.put('/api/settings', requireAuth, requirePermission('manage_settings'), (req
   res.json(updatedSettings);
 });
 
+function getCairoTodayIso(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+}
+
+function getCairoCurrentTimeHHMM(): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).format(new Date());
+}
+
 // Backup & Restore Endpoints
 app.get('/api/backup/download', requireAuth, requirePermission('manage_settings'), (req: any, res) => {
   const { ip, ua } = getRequestMeta(req);
   const backup = db.getFullBackup();
-  
-  db.logActivity(
-    req.user.username,
-    'تنزيل نسخة احتياطية',
-    `تم تصدير نسخة احتياطية كاملة من قاعدة البيانات (${backup.invoices.length} فاتورة، ${backup.services.length} خدمة، ${backup.customers.length} عميل)`,
-    ip,
-    ua
-  );
+  const mode = typeof req.query?.mode === 'string' ? req.query.mode : 'local';
 
-  const dateStr = new Date().toISOString().split('T')[0];
+  if (mode !== 'drive_auto' && mode !== 'drive_manual') {
+    db.logActivity(
+      req.user.username,
+      'تنزيل نسخة احتياطية',
+      `تم تصدير نسخة احتياطية كاملة من قاعدة البيانات (${backup.invoices.length} فاتورة، ${backup.services.length} خدمة، ${backup.customers.length} عميل)`,
+      ip,
+      ua
+    );
+  }
+
+  const dateStr = getCairoTodayIso();
   const filename = `highcare_erb_backup_${dateStr}.json`;
 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.send(JSON.stringify(backup, null, 2));
+});
+
+app.get('/api/backup/drive-config', requireAuth, requirePermission('manage_settings'), (_req, res) => {
+  const config: DriveBackupConfig = db.getDriveBackupConfig();
+  res.json({
+    ...config,
+    todayDate: getCairoTodayIso(),
+    currentTime: getCairoCurrentTimeHHMM()
+  });
+});
+
+app.put('/api/backup/drive-config', requireAuth, requirePermission('manage_settings'), (req: any, res) => {
+  const { enabled, folderName, backupTime, folderId, googleEmail } = req.body || {};
+  const { ip, ua } = getRequestMeta(req);
+
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    return res.status(400).json({ error: 'قيمة تفعيل النسخ الاحتياطي غير صالحة' });
+  }
+  if (folderName !== undefined) {
+    if (typeof folderName !== 'string' || !folderName.trim() || folderName.trim().length > 120) {
+      return res.status(400).json({ error: 'اسم مجلد Google Drive يجب أن يكون نصاً لا يتجاوز 120 حرفاً' });
+    }
+  }
+  if (backupTime !== undefined) {
+    if (typeof backupTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(backupTime)) {
+      return res.status(400).json({ error: 'صيغة موعد النسخ الاحتياطي غير صالحة (يجب أن تكون HH:MM)' });
+    }
+  }
+  if (folderId !== undefined && folderId !== null && typeof folderId !== 'string') {
+    return res.status(400).json({ error: 'معرف مجلد Google Drive غير صالح' });
+  }
+  if (googleEmail !== undefined && googleEmail !== null && typeof googleEmail !== 'string') {
+    return res.status(400).json({ error: 'البريد الإلكتروني لحساب Google غير صالح' });
+  }
+
+  const updated = db.saveDriveBackupConfig(
+    {
+      enabled,
+      folderName,
+      backupTime,
+      folderId,
+      googleEmail
+    },
+    req.user.username,
+    ip,
+    ua
+  );
+
+  res.json({
+    ...updated,
+    todayDate: getCairoTodayIso(),
+    currentTime: getCairoCurrentTimeHHMM()
+  });
+});
+
+app.post('/api/backup/drive-record', requireAuth, requirePermission('manage_settings'), (req: any, res) => {
+  const { date, fileId, fileName, folderId, googleEmail, mode, error } = req.body || {};
+  const { ip, ua } = getRequestMeta(req);
+
+  if (typeof error === 'string' && error.trim()) {
+    const updated = db.recordDriveBackupError(error.trim().slice(0, 300));
+    return res.json({
+      ...updated,
+      todayDate: getCairoTodayIso(),
+      currentTime: getCairoCurrentTimeHHMM()
+    });
+  }
+
+  const normalizedDate = typeof date === 'string' && isValidIsoDate(date) ? date : getCairoTodayIso();
+  if (typeof fileId !== 'string' || !fileId.trim() || typeof fileName !== 'string' || !fileName.trim()) {
+    return res.status(400).json({ error: 'بيانات ملف النسخة الاحتياطية على Google Drive غير مكتملة' });
+  }
+
+  const normalizedMode: 'auto' | 'manual' | 'sync' =
+    mode === 'manual' || mode === 'sync' ? mode : 'auto';
+
+  const updated = db.recordDriveBackupSuccess(
+    {
+      date: normalizedDate,
+      fileId: fileId.trim(),
+      fileName: fileName.trim(),
+      folderId: typeof folderId === 'string' ? folderId.trim() : folderId === null ? null : undefined,
+      googleEmail: typeof googleEmail === 'string' ? googleEmail.trim() : googleEmail === null ? null : undefined,
+      mode: normalizedMode
+    },
+    req.user.username,
+    ip,
+    ua
+  );
+
+  res.json({
+    ...updated,
+    todayDate: getCairoTodayIso(),
+    currentTime: getCairoCurrentTimeHHMM()
+  });
 });
 
 app.post('/api/backup/restore', requireAuth, requirePermission('manage_settings'), express.json({ limit: '50mb' }), (req: any, res) => {

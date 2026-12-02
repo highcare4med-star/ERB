@@ -189,6 +189,22 @@ export interface ExternalExpenseRecord {
   createdAt: string;
 }
 
+export interface DriveBackupConfig {
+  enabled: boolean;
+  folderName: string;
+  backupTime: string;
+  folderId?: string | null;
+  lastBackupDate?: string | null;
+  lastBackupAt?: string | null;
+  lastBackupFileId?: string | null;
+  lastBackupFileName?: string | null;
+  lastBackupBy?: string | null;
+  googleEmail?: string | null;
+  lastError?: string | null;
+  todayDate?: string;
+  currentTime?: string;
+}
+
 export interface AppState {
   token: string | null;
   user: {
